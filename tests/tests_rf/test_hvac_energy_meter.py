@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime as dt
+from datetime import UTC, datetime as dt, timedelta as td
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from ramses_rf.address import Address
+from ramses_rf.commands.builders import build_dto
+from ramses_rf.commands.core import Command as Intent
 from ramses_rf.const import (
     DEV_TYPE_MAP,
     SZ_ENERGY_E1,
@@ -23,7 +25,8 @@ from ramses_rf.devices import (
     best_dev_role,
     class_dev_hvac,
 )
-from ramses_rf.enums import Topic, TopologyAction
+from ramses_rf.devices.helpers import build_rq_cmd
+from ramses_rf.enums import Action, Topic, TopologyAction
 from ramses_rf.messages import Message
 from ramses_rf.messages.core import Message as CoreMessage
 from ramses_rf.models import HvacState, TopologyChangedEvent
@@ -362,7 +365,7 @@ def test_topology_handler_respects_locked_and_ignores_otb_2401() -> None:
 
 
 def test_emr_polling_schedule_is_passive_for_2401() -> None:
-    """EMR polls 10E0 daily and does not actively poll 2401."""
+    """EMR polls 10E0 daily and does not actively poll 2401 by default."""
     meter = MagicMock()
     meter._SLUG = DevType.EMR
     meter.is_faked = False
@@ -373,3 +376,100 @@ def test_emr_polling_schedule_is_passive_for_2401() -> None:
     schedule = PollingManager.resolve_schedule_for_device(meter)
     assert schedule == {Code._10E0: INTERVAL_DAILY}
     assert Code._2401 not in schedule
+
+
+# ---------------------------------------------------------------------------
+# Active polling tests (RQ 2401 with num_repeats=0)
+# ---------------------------------------------------------------------------
+
+
+def test_build_get_energy_meter_command_single_frame_no_repeats() -> None:
+    """GET_ENERGY_METER builds RQ 2401 001 00 with num_repeats=0."""
+    intent = Intent(
+        src=Address("18:069132"),
+        dst=Address("29:261197"),
+        action=Action.GET_ENERGY_METER,
+        data={},
+    )
+    dto = build_dto(intent)
+
+    assert dto.verb == "RQ"
+    assert dto.addr1 == "18:069132"
+    assert dto.addr2 == "29:261197"
+    assert dto.addr3 == "--:------"
+    assert dto.code == Code._2401
+    assert dto.payload == "00"
+    assert dto.num_repeats == 0
+    assert str(dto) == "RQ --- 18:069132 29:261197 --:------ 2401 001 00"
+
+
+def test_build_rq_cmd_respects_optional_num_repeats() -> None:
+    """build_rq_cmd preserves default num_repeats=1 unless explicitly overridden."""
+    default_dto = build_rq_cmd("29:261197", Code._10E0)
+    assert default_dto.num_repeats == 1
+
+    single_dto = build_rq_cmd("29:261197", Code._2401, num_repeats=0)
+    assert single_dto.num_repeats == 0
+    assert single_dto.payload == "00"
+
+
+@pytest.mark.asyncio
+async def test_emr_opt_in_active_polling_sends_num_repeats_zero() -> None:
+    """Opting into 2401 polling on an EMR schedules and transmits with num_repeats=0."""
+    meter = MagicMock()
+    meter.id = "29:261197"
+    meter._SLUG = DevType.EMR
+    meter.is_faked = False
+    meter.is_battery = False
+    meter.polling_interval = {Code._2401: 900}
+    meter._polling_interval_scalar = None
+
+    schedule = PollingManager.resolve_schedule_for_device(meter)
+    assert schedule == {Code._10E0: INTERVAL_DAILY, Code._2401: 900}
+
+    gateway = MagicMock()
+    gateway.config.disable_polling = False
+    gateway.device_registry.devices = [meter]
+    gateway.device_registry.device_by_id = {meter.id: meter}
+    gateway._async_send_dto = AsyncMock()
+
+    pm = PollingManager(gateway, shadow_mode=False)
+    pm.update_device_tasks(meter)
+
+    task_2401 = pm._tasks[(meter.id, Code._2401)]
+    task_10e0 = pm._tasks[(meter.id, Code._10E0)]
+    assert task_2401.num_repeats == 0
+    assert task_10e0.num_repeats is None
+
+    # Force only the 2401 task due and run a poll cycle
+    task_2401.next_due = dt.now(UTC) - td(seconds=1)
+    task_10e0.next_due = dt.now(UTC) + td(hours=1)
+
+    processed = await pm.poll_due_commands()
+    assert processed == 1
+    gateway._async_send_dto.assert_awaited_once()
+    sent_dto = gateway._async_send_dto.call_args.args[0]
+    assert sent_dto.verb == "RQ"
+    assert sent_dto.addr2 == "29:261197"
+    assert sent_dto.code == Code._2401
+    assert sent_dto.payload == "00"
+    assert sent_dto.num_repeats == 0
+
+
+@pytest.mark.asyncio
+async def test_hvac_energy_meter_poll_energy_dispatches_intent() -> None:
+    """HvacEnergyMeter.poll_energy() sends a GET_ENERGY_METER intent via dispatcher."""
+    meter = HvacEnergyMeter.__new__(HvacEnergyMeter)
+    meter.id = "29:261197"  # type: ignore[assignment]
+    gateway = MagicMock()
+    gateway.hgi = MagicMock(id="18:069132")
+    gateway.dispatcher.send = AsyncMock(return_value=None)
+    meter._gateway = gateway
+
+    await meter.poll_energy()
+
+    gateway.dispatcher.send.assert_awaited_once()
+    sent_intent = gateway.dispatcher.send.call_args.args[0]
+    assert sent_intent.action == Action.GET_ENERGY_METER
+    assert sent_intent.src == Address("18:069132")
+    assert sent_intent.dst == Address("29:261197")

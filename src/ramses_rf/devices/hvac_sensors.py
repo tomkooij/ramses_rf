@@ -26,6 +26,7 @@ from ramses_rf.models import DeviceTraits, HvacState
 from ramses_rf.strategies import VentilationControlStrategy, best_hvac_strategy
 from ramses_rf.typing import SchemaT
 from ramses_tx import Packet, Priority
+from ramses_tx.address import HGI_DEV_ADDR
 from ramses_tx.const import Code
 from ramses_tx.typing import DeviceIdT
 
@@ -366,6 +367,24 @@ class HvacEnergyMeter(HvacSensorBase):  # EMR: RP/I 2401
         :rtype: float | None
         """
         return self.hvac_state.energy_e3
+
+    async def poll_energy(self) -> Message | None:
+        """Actively poll this meter for its current energy counters (``RQ 2401``).
+
+        Dispatches a single-frame ``RQ 2401 001 00`` (``num_repeats=0``) so the
+        meter's rapid ``RP 2401`` reply is not lost during repeat transmissions.
+
+        :return: The reply message if received, or None.
+        :rtype: Message | None
+        """
+        hgi = getattr(self._gateway, "hgi", None)
+        intent = Intent(
+            src=Address(hgi.id) if hgi else HGI_DEV_ADDR,
+            dst=Address(self.id),
+            action=Action.GET_ENERGY_METER,
+            data={},
+        )
+        return await self._gateway.dispatcher.send(intent)
 
     async def status(self) -> SchemaT:
         """Return the status of the RF energy meter.
