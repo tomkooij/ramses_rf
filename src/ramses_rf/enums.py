@@ -60,6 +60,7 @@ class DevType(StrEnum):
     REM = "REM"  # ??: HVAC switch
     SW2 = "SW2"  # ??: HVAC switch, Orcon variant
     DIS = "DIS"  # ??: HVAC switch with display
+    EMR = "EMR"  # ??: HVAC energy meter (kWh)
 
 
 # slugs for zone entity klasses, used by 0005/000C

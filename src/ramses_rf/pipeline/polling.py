@@ -139,6 +139,10 @@ DEFAULT_POLLING_SCHEDULES: Final[dict[str, dict[Code | str, int | None]]] = {
     DevType.CO2: {
         Code._10E0: INTERVAL_DAILY,  # Device Specification / Info
     },
+    # HVAC RF Energy Meter (mains-powered, passive 2401 reception)
+    DevType.EMR: {
+        Code._10E0: INTERVAL_DAILY,  # Device Specification / Info
+    },
     # Battery-Powered Devices - Polling disabled to preserve battery life
     DevType.TRV: {Code._10E0: None, Code._1060: None},
     DevType.THM: {Code._10E0: None, Code._1060: None},

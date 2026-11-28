@@ -12,6 +12,9 @@ from ramses_rf.config import SZ_BOUND_TO
 from ramses_rf.const import (
     HEARTBEAT_TIMEOUT_SENSOR,
     SZ_CO2_LEVEL,
+    SZ_ENERGY_E1,
+    SZ_ENERGY_E2,
+    SZ_ENERGY_E3,
     SZ_INDOOR_HUMIDITY,
     SZ_PRESENCE_DETECTED,
     SZ_TEMPERATURE,
@@ -329,3 +332,51 @@ class HvacCarbonDioxideSensor(CarbonDioxide, Fakeable):  # CO2: I/1298
         return await self._gateway.dispatcher.send(
             intent, priority=Priority.HIGH
         )
+
+
+class HvacEnergyMeter(HvacSensorBase):  # EMR: RP/I 2401
+    """The class for an RF kWh energy meter (e.g. Itho VMS-02J52).
+
+    The cardinal code is 2401 (13-byte or 14-byte payload carrying three
+    cumulative Wh counters E1, E2, E3).
+    """
+
+    _SLUG: str = DevType.EMR
+
+    async def energy_e1(self) -> float | None:
+        """Return cumulative energy counter E1 in kWh.
+
+        :return: Energy counter E1 in kWh, or None if not available.
+        :rtype: float | None
+        """
+        return self.hvac_state.energy_e1
+
+    async def energy_e2(self) -> float | None:
+        """Return cumulative energy counter E2 in kWh.
+
+        :return: Energy counter E2 in kWh, or None if not available.
+        :rtype: float | None
+        """
+        return self.hvac_state.energy_e2
+
+    async def energy_e3(self) -> float | None:
+        """Return cumulative energy counter E3 in kWh.
+
+        :return: Energy counter E3 in kWh, or None if not available.
+        :rtype: float | None
+        """
+        return self.hvac_state.energy_e3
+
+    async def status(self) -> SchemaT:
+        """Return the status of the RF energy meter.
+
+        :return: A dictionary containing the meter's status including E1..E3 in kWh.
+        :rtype: SchemaT
+        """
+        base_status = await super().status()
+        return {
+            **base_status,
+            SZ_ENERGY_E1: await self.energy_e1(),
+            SZ_ENERGY_E2: await self.energy_e2(),
+            SZ_ENERGY_E3: await self.energy_e3(),
+        }

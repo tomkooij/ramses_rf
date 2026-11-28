@@ -1,0 +1,375 @@
+"""Unit and integration tests for Itho / Klimaatgarant RF kWh energy meters (VMS-02J52, 2401)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime as dt
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from ramses_rf.address import Address
+from ramses_rf.const import (
+    DEV_TYPE_MAP,
+    SZ_ENERGY_E1,
+    SZ_ENERGY_E2,
+    SZ_ENERGY_E3,
+    SZ_HEAT_DEMAND,
+    DevType,
+)
+from ramses_rf.devices import (
+    CLASS_BY_SLUG,
+    HvacEnergyMeter,
+    best_dev_role,
+    class_dev_hvac,
+)
+from ramses_rf.enums import Topic, TopologyAction
+from ramses_rf.messages import Message
+from ramses_rf.messages.core import Message as CoreMessage
+from ramses_rf.models import HvacState, TopologyChangedEvent
+from ramses_rf.payloads import (
+    HvacEnergyMeterPayload,
+    OpenThermParamsPayload,
+    get_payload_class,
+)
+from ramses_rf.pipeline.polling import INTERVAL_DAILY, PollingManager
+from ramses_rf.pipeline.topology_handlers.hvac import HvacTopologyHandler
+from ramses_rf.protocol.fingerprints import check_signature
+from ramses_rf.routing import StateHeader
+from ramses_rf.state_projector import _update_hvac_state
+from ramses_tx.const import Code
+from ramses_tx.packet import Packet
+
+# ---------------------------------------------------------------------------
+# Payload decoding tests (live field testvectors)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    (
+        "hex_payload",
+        "expected_e1",
+        "expected_e2",
+        "expected_e3",
+        "expected_tail",
+    ),
+    [
+        # Type 29 (13B) - Heat pump (3 counters)
+        ("000064E57400431DBD004BD1B0", 6612.340, 4398.525, 4968.880, None),
+        # Type 29 (13B) - WTW (1 counter)
+        ("00002B8FB40000000000000000", 2854.836, 0.0, 0.0, None),
+        # Type 37 (14B) - PV inverter
+        ("00016EADA0000000000000000000", 24030.624, 0.0, 0.0, 0x00),
+        ("00016EC04B000000000000000000", 24035.403, 0.0, 0.0, 0x00),
+        # Type 37 (14B) - WTW
+        ("000010D614000000000000000000", 1103.380, 0.0, 0.0, 0x00),
+        ("000010D8D1000000000000000000", 1104.081, 0.0, 0.0, 0x00),
+        # Type 37 (14B) - 4-byte alignment proof (E2=1 Wh, E3=1 Wh, tail=00)
+        ("00000C94B9000000010000000100", 824.505, 0.001, 0.001, 0x00),
+    ],
+)
+def test_energy_meter_2401_payload_vectors(
+    hex_payload: str,
+    expected_e1: float,
+    expected_e2: float,
+    expected_e3: float,
+    expected_tail: int | None,
+) -> None:
+    """All captured 13B and 14B 2401 vectors decode accurately and round-trip."""
+    raw = bytes.fromhex(hex_payload)
+
+    # Dispatched via the registered Code._2401 payload class
+    payload_cls = get_payload_class(Code._2401)
+    assert payload_cls is OpenThermParamsPayload
+
+    decoded = payload_cls.from_bytes(raw)
+    assert isinstance(decoded, HvacEnergyMeterPayload)
+    assert decoded.energy_e1 == pytest.approx(expected_e1)
+    assert decoded.energy_e2 == pytest.approx(expected_e2)
+    assert decoded.energy_e3 == pytest.approx(expected_e3)
+    assert decoded.tail == expected_tail
+
+    assert decoded.to_dict() == {
+        SZ_ENERGY_E1: expected_e1,
+        SZ_ENERGY_E2: expected_e2,
+        SZ_ENERGY_E3: expected_e3,
+    }
+    assert decoded.to_bytes() == raw
+
+
+def test_opentherm_2401_regression() -> None:
+    """Existing 2-byte and 4-byte OpenTherm 2401 payloads remain unchanged."""
+    p2 = OpenThermParamsPayload.from_bytes(bytes.fromhex("00CA"))
+    assert isinstance(p2, OpenThermParamsPayload)
+    assert p2.parameter_index == 0
+    assert p2.parameter_value == 202
+    assert p2.to_dict() == {SZ_HEAT_DEMAND: 1.0}
+
+    p4 = OpenThermParamsPayload.from_bytes(bytes.fromhex("0000040A"))
+    assert isinstance(p4, OpenThermParamsPayload)
+    assert p4.parameter_index == 0
+    assert p4.parameter_value == 0
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "00" * 12,  # too short (12B)
+        "00" * 15,  # too long (15B)
+        "01" + "00" * 12,  # 13B but index byte != 0x00
+        "01" + "00" * 13,  # 14B but index byte != 0x00
+    ],
+)
+def test_energy_meter_2401_rejects_invalid_frames(bad_hex: str) -> None:
+    """Invalid lengths (12B, 15B) or non-zero index byte raise ValueError."""
+    raw = bytes.fromhex(bad_hex)
+    with pytest.raises(ValueError):
+        HvacEnergyMeterPayload.from_bytes(raw)
+
+    # Registry dispatcher must also not misclassify them as HvacEnergyMeterPayload
+    decoded = OpenThermParamsPayload.from_bytes(raw)
+    assert not isinstance(decoded, HvacEnergyMeterPayload)
+
+
+# ---------------------------------------------------------------------------
+# Full Message parsing tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected_e1", "expected_e2", "expected_e3"),
+    [
+        (
+            "000 RP --- 29:261197 20:233821 --:------ 2401 013 000064E57400431DBD004BD1B0",
+            6612.340,
+            4398.525,
+            4968.880,
+        ),
+        (
+            "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000",
+            24030.624,
+            0.0,
+            0.0,
+        ),
+        (
+            "000 RP --- 37:249697 20:257400 --:------ 2401 014 00000C94B9000000010000000100",
+            824.505,
+            0.001,
+            0.001,
+        ),
+    ],
+)
+def test_message_decodes_2401_energy_meter(
+    frame: str, expected_e1: float, expected_e2: float, expected_e3: float
+) -> None:
+    """End-to-end Packet -> Message decoding yields energy_e1..e3 in kWh."""
+    pkt = Packet(dt.now(tz=UTC), frame)
+    msg = Message(pkt.to_dto())
+    assert isinstance(msg.payload, dict)
+    assert msg.payload[SZ_ENERGY_E1] == pytest.approx(expected_e1)
+    assert msg.payload[SZ_ENERGY_E2] == pytest.approx(expected_e2)
+    assert msg.payload[SZ_ENERGY_E3] == pytest.approx(expected_e3)
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint & Device Class / Factory tests
+# ---------------------------------------------------------------------------
+
+
+def test_fingerprint_vms_02j52_supports_type_29_and_37() -> None:
+    """VMS-02J52 signature is valid for both device types 29 and 37."""
+    check_signature("29", "00010021030200FFFF")
+    check_signature("37", "00010021030200FFFF")
+
+
+def test_dev_type_emr_registration() -> None:
+    """DevType.EMR is registered in DEV_TYPE_MAP, HVAC_SLUGS, and CLASS_BY_SLUG."""
+    assert DevType.EMR == "EMR"
+    assert DEV_TYPE_MAP.HVAC_SLUGS[DevType.EMR] == "energy_meter"
+    assert CLASS_BY_SLUG[DevType.EMR] is HvacEnergyMeter
+
+
+@pytest.mark.parametrize(
+    ("dev_id", "frame"),
+    [
+        (
+            "29:261197",
+            "000 RP --- 29:261197 20:233821 --:------ 2401 013 000064E57400431DBD004BD1B0",
+        ),
+        (
+            "37:245360",
+            "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000",
+        ),
+        (
+            "37:245360",
+            "000  I --- 37:245360 63:262142 --:------ 10E0 028 0000010021030200FFFFFFFFFFFFFFFFFFFF564D532D30324A353200",
+        ),
+    ],
+)
+def test_class_dev_hvac_eavesdrops_energy_meter(
+    dev_id: str, frame: str
+) -> None:
+    """Eavesdropping RP 2401 (13/14B) or I 10E0 (VMS-02J52) resolves HvacEnergyMeter."""
+    pkt = Packet(dt.now(tz=UTC), frame)
+    msg = Message(pkt.to_dto())
+    addr = Address(dev_id)
+
+    assert class_dev_hvac(addr, msg=msg, eavesdrop=True) is HvacEnergyMeter
+    assert best_dev_role(addr, msg=msg, eavesdrop=True) is HvacEnergyMeter
+
+
+# ---------------------------------------------------------------------------
+# State projection & HvacEnergyMeter status tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_state_projector_updates_meter_but_not_destination_wpu() -> None:
+    """2401 energy counters update the sending meter's HvacState, not the destination WPU."""
+    pkt = Packet(
+        dt.now(tz=UTC),
+        "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000",
+    )
+    msg = Message(pkt.to_dto())
+    assert isinstance(msg.payload, dict)
+
+    meter = MagicMock(spec=HvacEnergyMeter)
+    meter.id = "37:245360"
+    meter._SLUG = DevType.EMR
+    meter.hvac_state = HvacState()
+    meter.get_configured_strategy.return_value = None
+
+    wpu = MagicMock()
+    wpu.id = "20:257336"
+    wpu._SLUG = DevType.HVC
+    wpu.hvac_state = HvacState()
+    wpu.get_configured_strategy.return_value = None
+
+    _update_hvac_state(meter, msg.payload, msg)
+    _update_hvac_state(wpu, msg.payload, msg)
+
+    assert meter.hvac_state.energy_e1 == pytest.approx(24030.624)
+    assert meter.hvac_state.energy_e2 == pytest.approx(0.0)
+    assert meter.hvac_state.energy_e3 == pytest.approx(0.0)
+
+    # Destination WPU must not be polluted by a meter's energy counters
+    assert wpu.hvac_state.energy_e1 is None
+    assert wpu.hvac_state.energy_e2 is None
+    assert wpu.hvac_state.energy_e3 is None
+
+
+# ---------------------------------------------------------------------------
+# HvacTopologyHandler promotion & legacy CO2 -> EMR migration tests
+# ---------------------------------------------------------------------------
+
+
+def _make_core_msg(frame: str) -> CoreMessage:
+    """Build a real L7 CoreMessage from a raw RAMSES-II packet frame."""
+    now = dt.now(tz=UTC)
+    pkt = Packet(now, frame)
+    dto = pkt.to_dto()
+    legacy_msg = Message(dto)
+    data = legacy_msg.payload if isinstance(legacy_msg.payload, dict) else {}
+    return CoreMessage(
+        topic=Topic.STATE_UPDATE,
+        header=StateHeader.create(
+            code=legacy_msg.code,
+            verb=legacy_msg.verb,
+            source_id=legacy_msg.src.id,
+            context_value=None,
+        ),
+        src=legacy_msg.src,
+        dst=legacy_msg.dst,
+        data=data,
+        packets=(dto,),
+        timestamp=now,
+    )
+
+
+def _make_handler(
+    emitted: list[TopologyChangedEvent],
+    class_map: dict[str, dict[str, Any]] | None = None,
+) -> HvacTopologyHandler:
+    lookup = (
+        (lambda dev_id: class_map.get(dev_id))
+        if class_map is not None
+        else None
+    )
+    return HvacTopologyHandler(
+        emitted.append,
+        enable_eavesdrop=True,
+        device_class_lookup_cb=lookup,
+    )
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected_causation"),
+    [
+        (
+            "000 RP --- 29:261197 20:233821 --:------ 2401 013 000064E57400431DBD004BD1B0",
+            "Rule_HVAC_2401_EnergyMeter_to_EMR",
+        ),
+        (
+            "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000",
+            "Rule_HVAC_2401_EnergyMeter_to_EMR",
+        ),
+        (
+            "000  I --- 37:245360 63:262142 --:------ 10E0 028 0000010021030200FFFFFFFFFFFFFFFFFFFF564D532D30324A353200",
+            "Rule_HVAC_10E0_VMS02J52_to_EMR",
+        ),
+    ],
+)
+def test_topology_handler_promotes_and_migrates_to_emr(
+    frame: str, expected_causation: str
+) -> None:
+    """2401 (13/14B) and 10E0 (VMS-02J52) promote unknown or legacy CO2 devices to EMR."""
+    core_msg = _make_core_msg(frame)
+
+    emitted: list[TopologyChangedEvent] = []
+    handler = _make_handler(emitted, {core_msg.src.id: {"class": DevType.CO2}})
+    handler.consume(core_msg)
+
+    assert len(emitted) == 1
+    assert emitted[0].action == TopologyAction.UPDATE_DEVICE_CLASS
+    assert emitted[0].device_id == core_msg.src.id
+    assert emitted[0].metadata == {"device_class": DevType.EMR}
+    assert emitted[0].causation == expected_causation
+
+
+def test_topology_handler_respects_locked_and_ignores_otb_2401() -> None:
+    """Locked devices are not reclassified; OTB 10: 2401 never triggers EMR."""
+    meter_msg = _make_core_msg(
+        "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000"
+    )
+
+    emitted: list[TopologyChangedEvent] = []
+    handler = _make_handler(
+        emitted, {"37:245360": {"class": DevType.CO2, "locked": True}}
+    )
+    handler.consume(meter_msg)
+    assert emitted == []
+
+    otb_msg = _make_core_msg(
+        "000 RP --- 10:048122 18:013393 --:------ 2401 004 00000100"
+    )
+    handler.consume(otb_msg)
+    assert emitted == []
+
+
+# ---------------------------------------------------------------------------
+# Polling schedule test (passive 2401 only)
+# ---------------------------------------------------------------------------
+
+
+def test_emr_polling_schedule_is_passive_for_2401() -> None:
+    """EMR polls 10E0 daily and does not actively poll 2401."""
+    meter = MagicMock()
+    meter._SLUG = DevType.EMR
+    meter.is_faked = False
+    meter.is_battery = False
+    meter.polling_interval = None
+    meter._polling_interval_scalar = None
+
+    schedule = PollingManager.resolve_schedule_for_device(meter)
+    assert schedule == {Code._10E0: INTERVAL_DAILY}
+    assert Code._2401 not in schedule

@@ -96,16 +96,28 @@ __DEVICE_INFO_RAW: dict[str, DeviceFingerprint] = {
     "0001FA100B0001FEFE": {"slug": "FAN", "dev_type": "18", "date": "2019-07-22", "desc": "BRDG-02A55"},  # .        NOTE: 18:  31D9, 31DA, 1F09
     "0001C8820C006AFEFF": {"slug": "FAN", "dev_type": "18", "date": "2019-08-20", "desc": "HRA82"},  # .             NOTE: 18:  (only I|042F, I|10E0)
     #
-    "00010021030200FFFF": {"slug": "CO2", "dev_type": "37", "date": "0000-00-00", "desc": "VMS-02J52"},  # .                                1298, 22F3, 31E0
+    "00010021030200FFFF": {"slug": "EMR", "dev_type": "37", "date": "0000-00-00", "desc": "VMS-02J52"},  # .          RF kWh energy meter (29: & 37:, 2401)
     "0001C8930A0967FEFF": {"slug": "FAN", "dev_type": "32", "date": "2020-10-06", "desc": "VMZ-15V13"},  # .          *Zone Valve* 1298, 22F3, 31E0
     "0001C893090867FEFF": {"slug": "FAN", "dev_type": "32", "date": "2020-06-19", "desc": "VMZ-15V13"},  # .          *Zone Valve* 1298, 22F3, 31E0
 }
 # fmt: on
 
+# Signatures observed under multiple RAMSES device type prefixes in the field
+__MULTI_TYPE_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "00010021030200FFFF": ("29", "37"),  # VMS-02J52 RF kWh energy meter
+}
+
 __DEVICE_INFO: dict[str, list[str]] = {
-    t: [k for k, v in __DEVICE_INFO_RAW.items() if v["dev_type"] == t]
+    t: [
+        k
+        for k, v in __DEVICE_INFO_RAW.items()
+        if v["dev_type"] == t or t in __MULTI_TYPE_SIGNATURES.get(k, ())
+    ]
     for t in sorted(
-        dict.fromkeys(v["dev_type"] for v in __DEVICE_INFO_RAW.values())
+        dict.fromkeys(
+            [v["dev_type"] for v in __DEVICE_INFO_RAW.values()]
+            + [t for types in __MULTI_TYPE_SIGNATURES.values() for t in types]
+        )
     )
 }  # convert to {dev_type: [signature, ...]}
 
@@ -156,7 +168,7 @@ def check_signature(device_type: str, signature: str) -> None:
 # VMN-23LM33   - REM?
 # VMN-23LMH23  - REM - 4 button RF Switch
 
-# VMS-02J52    - ???
+# VMS-02J52    - EMR - RF kWh energy meter (Itho / Klimaatgarant)
 # VMS-02MC05   - CO2 -
 # VMS-15C16    - CO2 - CO2 Sensor (no remote)
 # VMS-12C39    - CO2 - CO2 Sensor, incl. integrated control, PIR?

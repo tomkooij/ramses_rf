@@ -35,6 +35,7 @@ from ..protocol.opentherm import (
     parity,
 )
 from .base import PayloadBase
+from .hvac import HvacEnergyMeterPayload
 from .registry import register_payload
 
 if TYPE_CHECKING:
@@ -861,15 +862,21 @@ class OpenThermParamsPayload(PayloadBase):
     parameter_value: int
 
     @classmethod
-    def from_bytes(cls, raw_data: bytes) -> Self:
-        """Unpack OpenTherm parameters binary payload.
+    def from_bytes(cls, raw_data: bytes) -> Self | HvacEnergyMeterPayload:
+        """Unpack OpenTherm parameters or RF energy meter binary payload.
+
+        Dispatches 13-byte and 14-byte ``0x00``-prefixed frames to
+        :class:`HvacEnergyMeterPayload` while preserving existing OpenTherm
+        decoding for 2/4-byte frames.
 
         :param raw_data: Raw binary byte string.
         :type raw_data: bytes
-        :returns: Unpacked OpenThermParamsPayload instance.
-        :rtype: Self
+        :returns: Unpacked OpenThermParamsPayload or HvacEnergyMeterPayload instance.
+        :rtype: Self | HvacEnergyMeterPayload
         :raises ValueError: If raw_data length is less than 2 bytes.
         """
+        if len(raw_data) in (13, 14) and raw_data[0] == 0x00:
+            return HvacEnergyMeterPayload.from_bytes(raw_data)
         if len(raw_data) < 2:
             raise ValueError(
                 f"Invalid payload length for 2401: {len(raw_data)}"
