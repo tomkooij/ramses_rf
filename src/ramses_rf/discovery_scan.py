@@ -281,10 +281,24 @@ _FAN_SIGNATURE_PAIRS: frozenset[str] = frozenset(
 # (always FAN) and handled in _UNAMBIGUOUS_HVAC_PREFIXES above.
 _AMBIGUOUS_HVAC_PREFIX_TYPES: dict[str, frozenset[DevType]] = {
     "29": frozenset(
-        {DevType.FAN, DevType.CO2, DevType.HUM, DevType.REM, DevType.DIS}
+        {
+            DevType.FAN,
+            DevType.CO2,
+            DevType.EMR,
+            DevType.HUM,
+            DevType.REM,
+            DevType.DIS,
+        }
     ),
     "37": frozenset(
-        {DevType.FAN, DevType.REM, DevType.CO2, DevType.HUM, DevType.DIS}
+        {
+            DevType.FAN,
+            DevType.REM,
+            DevType.CO2,
+            DevType.EMR,
+            DevType.HUM,
+            DevType.DIS,
+        }
     ),
 }
 

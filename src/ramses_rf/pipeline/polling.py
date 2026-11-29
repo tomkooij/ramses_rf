@@ -139,6 +139,12 @@ DEFAULT_POLLING_SCHEDULES: Final[dict[str, dict[Code | str, int | None]]] = {
     DevType.CO2: {
         Code._10E0: INTERVAL_DAILY,  # Device Specification / Info
     },
+    # HVAC RF Energy Meter (mains-powered; 2401 is passive by default and can
+    # be opted into via polling_interval={"2401": <secs>} with num_repeats=0)
+    DevType.EMR: {
+        Code._10E0: INTERVAL_DAILY,  # Device Specification / Info
+        Code._2401: None,  # Opt-in active poll (single frame, no repeats)
+    },
     # Battery-Powered Devices - Polling disabled to preserve battery life
     DevType.TRV: {Code._10E0: None, Code._1060: None},
     DevType.THM: {Code._10E0: None, Code._1060: None},
@@ -208,6 +214,7 @@ class PollingTask:
     last_missed_at: dt | None = None
     payload: str | None = None
     retry_interval: int | None = None
+    num_repeats: int | None = None
 
 
 class PollingManager:
@@ -292,12 +299,20 @@ class PollingManager:
 
         schedule: dict[str, int | None] = dict(fallback_schedule)
 
-        # Override with explicit SSOT schema traits if provided
+        # Override with explicit SSOT schema traits if provided.
+        # Scalar overrides only adjust codes enabled by default (preserving
+        # opt-in None entries such as EMR 2401 so active polling requires an
+        # explicit per-code dict override like {"2401": 900}).
         scalar_override = getattr(device, "_polling_interval_scalar", None)
         if isinstance(scalar_override, int):
-            schedule = {code: scalar_override for code in fallback_schedule}
+            schedule = {
+                code: (scalar_override if default_val is not None else None)
+                for code, default_val in fallback_schedule.items()
+            }
             user_intervals: PollingIntervalsT = {
-                str(code): scalar_override for code in fallback_schedule
+                str(code): scalar_override
+                for code, default_val in fallback_schedule.items()
+                if default_val is not None
             }
         elif device.polling_interval is not None:
             schedule.update(device.polling_interval)
@@ -547,6 +562,12 @@ class PollingManager:
                     and interval == INTERVAL_FAN_KEEP_ALIVE
                     else None
                 )
+                # EMR 2401 active polls must send a single frame (num_repeats=0)
+                # because meters answer within tens of milliseconds and repeat
+                # transmissions would collide with the incoming RP 2401 reply.
+                task_repeats = (
+                    0 if slug == DevType.EMR and code == Code._2401 else None
+                )
                 if dkey not in self._tasks:
                     # 2E04 gets an early first poll so the real system
                     # mode is hydrated shortly after startup instead of
@@ -564,11 +585,13 @@ class PollingManager:
                         next_due=now + td(seconds=delay),
                         payload=self._default_rq_payload(code, slug),
                         retry_interval=retry_secs,
+                        num_repeats=task_repeats,
                     )
                     self._wake_event.set()
                 else:
                     task = self._tasks[dkey]
                     task.retry_interval = retry_secs
+                    task.num_repeats = task_repeats
                     if task.interval != interval:
                         # Reschedule from now so the new cadence applies
                         # at once — e.g. the 10E0/10D0 keep-alive swap
@@ -797,7 +820,10 @@ class PollingManager:
                 task.last_polled = now
                 task.next_due = now + td(seconds=task.interval)
                 cmd_dto = build_rq_cmd(
-                    task.device_id, task.code, payload=task.payload or "00"
+                    task.device_id,
+                    task.code,
+                    payload=task.payload or "00",
+                    num_repeats=task.num_repeats,
                 )
                 try:
                     await self._gateway._async_send_dto(cmd_dto)
