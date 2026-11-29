@@ -29,7 +29,6 @@ from .hvac import (
     HvacBypassStatePayload,
     HvacCounterPayload,
     HvacDevicePairingPayload,
-    HvacEnergyMeterPayload,
     HvacFanModePayload,
     HvacFanParamPayload,
     HvacFanRatePayload,
@@ -46,6 +45,7 @@ from .hvac import (
     SpiderThermostatPayload,
 )
 from .opentherm import (
+    HvacEnergyMeterPayload,
     Opcode2401Payload,
     OpenThermBridgeStatusPayload,
     OpenThermCapacityPayload,
