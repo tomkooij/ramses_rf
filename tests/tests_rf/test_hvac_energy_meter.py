@@ -40,7 +40,7 @@ from ramses_rf.pipeline.topology_handlers.hvac import HvacTopologyHandler
 from ramses_rf.protocol.fingerprints import check_signature
 from ramses_rf.routing import StateHeader
 from ramses_rf.state_projector import _update_hvac_state
-from ramses_tx.const import Code
+from ramses_tx.const import Code, Verb
 from ramses_tx.packet import Packet
 
 # ---------------------------------------------------------------------------
@@ -393,7 +393,7 @@ def test_build_get_energy_meter_command_single_frame_no_repeats() -> None:
     )
     dto = build_dto(intent)
 
-    assert dto.verb == "RQ"
+    assert dto.verb == Verb.RQ
     assert dto.addr1 == "18:069132"
     assert dto.addr2 == "29:261197"
     assert dto.addr3 == "--:------"
@@ -449,7 +449,7 @@ async def test_emr_opt_in_active_polling_sends_num_repeats_zero() -> None:
     assert processed == 1
     gateway._async_send_dto.assert_awaited_once()
     sent_dto = gateway._async_send_dto.call_args.args[0]
-    assert sent_dto.verb == "RQ"
+    assert sent_dto.verb == Verb.RQ
     assert sent_dto.addr2 == "29:261197"
     assert sent_dto.code == Code._2401
     assert sent_dto.payload == "00"
