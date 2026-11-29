@@ -46,6 +46,7 @@ from .hvac import (
     SpiderThermostatPayload,
 )
 from .opentherm import (
+    Opcode2401Payload,
     OpenThermBridgeStatusPayload,
     OpenThermCapacityPayload,
     OpenThermConfigPayload,
@@ -118,6 +119,7 @@ __all__ = [
     "HvacProgrammeSchemePayload",
     "HvacVentilationControlPayload",
     "HvacVentilationStatusPayload",
+    "Opcode2401Payload",
     "OpenThermBridgeStatusPayload",
     "OpenThermCapacityPayload",
     "OpenThermConfigPayload",

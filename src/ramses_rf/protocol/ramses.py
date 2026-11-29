@@ -732,9 +732,7 @@ _DEV_KLASSES_HVAC: dict[str, dict[Code, dict[Verb, PayloadT | set[str]]]] = {
     },
     DevType.EMR: {
         Code._10E0: {I_: {}, RP: {}},
-        Code._10E2: {I_: {}},
         Code._2401: {I_: {}, RP: {}},
-        Code._4401: {RP: {}},
     },
     DevType.HUM: {
         Code._042F: {I_: {}},

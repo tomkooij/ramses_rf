@@ -7,9 +7,9 @@ import logging
 from typing import TYPE_CHECKING
 
 from ramses_rf import exceptions as exc
-from ramses_rf.const import DEV_TYPE_MAP, SZ_ENERGY_E1, DevType
+from ramses_rf.const import DEV_TYPE_MAP, DevType
 from ramses_rf.models import DeviceTraits
-from ramses_tx.const import Code, Verb
+from ramses_rf.protocol.fingerprints import is_energy_meter_frame
 
 from .dev_filter import DeviceFilter
 from .dev_registry import DeviceRegistry
@@ -323,21 +323,8 @@ def class_dev_hvac(
             f"No HVAC class for: {device_address} (no msg)"
         )
 
-    if (
-        device_address.type in ("29", "37")
-        and isinstance(msg.payload, dict)
-        and (
-            (
-                msg.code == Code._2401
-                and msg.verb in (Verb.I_, Verb.RP)
-                and SZ_ENERGY_E1 in msg.payload
-            )
-            or (
-                msg.code == Code._10E0
-                and msg.verb in (Verb.I_, Verb.RP)
-                and msg.payload.get("description") == "VMS-02J52"
-            )
-        )
+    if is_energy_meter_frame(
+        device_address.type, msg.verb, msg.code, msg.payload
     ):
         return _HVAC_CLASS_BY_SLUG[DevType.EMR]
 

@@ -87,17 +87,6 @@ def build_rq_cmd(
         addr2 = device_id
         addr3 = NON_DEV_ADDR.id
 
-    if num_repeats is not None:
-        return CommandDTO(
-            verb=RQ,
-            addr1=addr1,
-            addr2=addr2,
-            addr3=addr3,
-            code=code,
-            payload=payload,
-            num_repeats=num_repeats,
-        )
-
     return CommandDTO(
         verb=RQ,
         addr1=addr1,
@@ -105,4 +94,5 @@ def build_rq_cmd(
         addr3=addr3,
         code=code,
         payload=payload,
+        num_repeats=1 if num_repeats is None else num_repeats,
     )

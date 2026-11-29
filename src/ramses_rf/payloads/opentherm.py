@@ -837,6 +837,39 @@ class OpenThermConfigPayload(PayloadBase):
 
 
 @register_payload(Code._2401)
+class Opcode2401Payload(PayloadBase):
+    """Master payload dispatcher for Opcode 2401.
+
+    Dispatches 13-byte and 14-byte ``0x00``-prefixed RF energy meter frames
+    to :class:`HvacEnergyMeterPayload` and all other frames (2/4-byte
+    OpenTherm operational parameters) to :class:`OpenThermParamsPayload`.
+    """
+
+    VARIANTS: ClassVar[tuple[type[PayloadBase], ...]] = ()
+
+    @classmethod
+    def from_bytes(
+        cls, raw_data: bytes
+    ) -> OpenThermParamsPayload | HvacEnergyMeterPayload:
+        """Unpack Opcode 2401 binary payload, dispatching by length and prefix.
+
+        :param raw_data: Raw binary byte string.
+        :type raw_data: bytes
+        :returns: Unpacked concrete variant dataclass instance.
+        :rtype: OpenThermParamsPayload | HvacEnergyMeterPayload
+        """
+        if len(raw_data) in (13, 14) and raw_data[0] == 0x00:
+            return HvacEnergyMeterPayload.from_bytes(raw_data)
+        return OpenThermParamsPayload.from_bytes(raw_data)
+
+    def to_bytes(self) -> bytes:
+        """Pack payload base default method.
+
+        :raises NotImplementedError: Master dispatcher must dispatch to variant.
+        """
+        raise NotImplementedError("Use concrete variant sub-dataclass")
+
+
 @dataclass(frozen=True, slots=True)
 class OpenThermParamsPayload(PayloadBase):
     """OpenTherm operational parameters payload (Opcode 2401).
@@ -862,21 +895,15 @@ class OpenThermParamsPayload(PayloadBase):
     parameter_value: int
 
     @classmethod
-    def from_bytes(cls, raw_data: bytes) -> Self | HvacEnergyMeterPayload:
-        """Unpack OpenTherm parameters or RF energy meter binary payload.
-
-        Dispatches 13-byte and 14-byte ``0x00``-prefixed frames to
-        :class:`HvacEnergyMeterPayload` while preserving existing OpenTherm
-        decoding for 2/4-byte frames.
+    def from_bytes(cls, raw_data: bytes) -> Self:
+        """Unpack OpenTherm parameters binary payload.
 
         :param raw_data: Raw binary byte string.
         :type raw_data: bytes
-        :returns: Unpacked OpenThermParamsPayload or HvacEnergyMeterPayload instance.
-        :rtype: Self | HvacEnergyMeterPayload
+        :returns: Unpacked OpenThermParamsPayload instance.
+        :rtype: Self
         :raises ValueError: If raw_data length is less than 2 bytes.
         """
-        if len(raw_data) in (13, 14) and raw_data[0] == 0x00:
-            return HvacEnergyMeterPayload.from_bytes(raw_data)
         if len(raw_data) < 2:
             raise ValueError(
                 f"Invalid payload length for 2401: {len(raw_data)}"
@@ -907,6 +934,9 @@ class OpenThermParamsPayload(PayloadBase):
         if heat_demand == 1.01:
             heat_demand = 1.0
         return {SZ_HEAT_DEMAND: heat_demand}
+
+
+Opcode2401Payload.VARIANTS = (OpenThermParamsPayload, HvacEnergyMeterPayload)
 
 
 # ----------------------------------------------------------------------

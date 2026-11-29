@@ -299,12 +299,20 @@ class PollingManager:
 
         schedule: dict[str, int | None] = dict(fallback_schedule)
 
-        # Override with explicit SSOT schema traits if provided
+        # Override with explicit SSOT schema traits if provided.
+        # Scalar overrides only adjust codes enabled by default (preserving
+        # opt-in None entries such as EMR 2401 so active polling requires an
+        # explicit per-code dict override like {"2401": 900}).
         scalar_override = getattr(device, "_polling_interval_scalar", None)
         if isinstance(scalar_override, int):
-            schedule = {code: scalar_override for code in fallback_schedule}
+            schedule = {
+                code: (scalar_override if default_val is not None else None)
+                for code, default_val in fallback_schedule.items()
+            }
             user_intervals: PollingIntervalsT = {
-                str(code): scalar_override for code in fallback_schedule
+                str(code): scalar_override
+                for code, default_val in fallback_schedule.items()
+                if default_val is not None
             }
         elif device.polling_interval is not None:
             schedule.update(device.polling_interval)

@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from ramses_rf.const import SZ_ENERGY_E1, DevType
+from ramses_rf.const import DevType
 from ramses_rf.enums import TopologyAction
 from ramses_rf.messages.core import Message
 from ramses_rf.models import TopologyChangedEvent
 from ramses_rf.pipeline.topology_handlers.base import TopologyHandler
+from ramses_rf.protocol.fingerprints import is_energy_meter_frame
 from ramses_rf.protocol.ramses import (
     HOUSEKEEPING_REPLY_CODES,
     HVAC_KLASS_BY_VC_PAIR,
@@ -78,6 +79,22 @@ _RECLASSIFY_THRESHOLD: int = 3
 # FAN-contradiction path below.
 _CO2_PROMOTABLE: frozenset[DevType] = frozenset(
     {DevType.REM, DevType.DIS, DevType.HUM}
+)
+
+# Classes that may be promoted/migrated directly to DevType.EMR on confirmed
+# VMS-02J52 frames (untyped/generic HVAC devices, or legacy CO2 entries from
+# before VMS-02J52 was reclassified).  Specific non-CO2 classes like FAN, REM,
+# DIS, and HUM are deliberately excluded.
+_EMR_PROMOTABLE: frozenset[str | None] = frozenset(
+    {
+        None,
+        DevType.DEV,
+        DevType.HVC,
+        DevType.CO2,
+        "generic_device",
+        "hvac_device",
+        "co2_sensor",
+    }
 )
 
 
@@ -246,36 +263,24 @@ class HvacTopologyHandler(TopologyHandler):
             src_prefix = getattr(msg.src, "type", None) or src_id[:2]
             if (
                 not is_locked
-                and current_class != DevType.EMR
-                and src_prefix in ("29", "37")
-                and isinstance(msg_data, dict)
+                and current_class in _EMR_PROMOTABLE
+                and is_energy_meter_frame(
+                    src_prefix, msg_verb, msg.header.code, msg_data
+                )
             ):
-                if (
-                    msg.header.code == Code._2401
-                    and msg_verb in (Verb.I_, Verb.RP)
-                    and SZ_ENERGY_E1 in msg_data
-                ):
-                    self._emit(
-                        TopologyChangedEvent(
-                            action=TopologyAction.UPDATE_DEVICE_CLASS,
-                            device_id=src_id,
-                            metadata={"device_class": DevType.EMR},
-                            causation="Rule_HVAC_2401_EnergyMeter_to_EMR",
-                        )
+                causation = (
+                    "Rule_HVAC_2401_EnergyMeter_to_EMR"
+                    if msg.header.code == Code._2401
+                    else "Rule_HVAC_10E0_VMS02J52_to_EMR"
+                )
+                self._emit(
+                    TopologyChangedEvent(
+                        action=TopologyAction.UPDATE_DEVICE_CLASS,
+                        device_id=src_id,
+                        metadata={"device_class": DevType.EMR},
+                        causation=causation,
                     )
-                elif (
-                    msg.header.code == Code._10E0
-                    and msg_verb in (Verb.I_, Verb.RP)
-                    and msg_data.get("description") == "VMS-02J52"
-                ):
-                    self._emit(
-                        TopologyChangedEvent(
-                            action=TopologyAction.UPDATE_DEVICE_CLASS,
-                            device_id=src_id,
-                            metadata={"device_class": DevType.EMR},
-                            causation="Rule_HVAC_10E0_VMS02J52_to_EMR",
-                        )
-                    )
+                )
 
             # --- Direct CO2 promotion ---
             # I 1298 is the CO2 level broadcast.  A standalone CO2

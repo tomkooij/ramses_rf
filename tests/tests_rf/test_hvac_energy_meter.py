@@ -32,12 +32,19 @@ from ramses_rf.messages.core import Message as CoreMessage
 from ramses_rf.models import HvacState, TopologyChangedEvent
 from ramses_rf.payloads import (
     HvacEnergyMeterPayload,
+    Opcode2401Payload,
     OpenThermParamsPayload,
     get_payload_class,
 )
 from ramses_rf.pipeline.polling import INTERVAL_DAILY, PollingManager
 from ramses_rf.pipeline.topology_handlers.hvac import HvacTopologyHandler
 from ramses_rf.protocol.fingerprints import check_signature
+from ramses_rf.protocol.ramses import (
+    _CODES_OF_BOTH_DOMAINS,
+    _CODES_OF_NO_DOMAIN,
+    CODES_OF_HEAT_DOMAIN_ONLY,
+    CODES_OF_HVAC_DOMAIN_ONLY,
+)
 from ramses_rf.routing import StateHeader
 from ramses_rf.state_projector import _update_hvac_state
 from ramses_tx.const import Code, Verb
@@ -81,9 +88,9 @@ def test_energy_meter_2401_payload_vectors(
     """All captured 13B and 14B 2401 vectors decode accurately and round-trip."""
     raw = bytes.fromhex(hex_payload)
 
-    # Dispatched via the registered Code._2401 payload class
+    # Dispatched via the registered Code._2401 master payload dispatcher
     payload_cls = get_payload_class(Code._2401)
-    assert payload_cls is OpenThermParamsPayload
+    assert payload_cls is Opcode2401Payload
 
     decoded = payload_cls.from_bytes(raw)
     assert isinstance(decoded, HvacEnergyMeterPayload)
@@ -130,8 +137,8 @@ def test_energy_meter_2401_rejects_invalid_frames(bad_hex: str) -> None:
         HvacEnergyMeterPayload.from_bytes(raw)
 
     # Registry dispatcher must also not misclassify them as HvacEnergyMeterPayload
-    decoded = OpenThermParamsPayload.from_bytes(raw)
-    assert not isinstance(decoded, HvacEnergyMeterPayload)
+    decoded = Opcode2401Payload.from_bytes(raw)
+    assert isinstance(decoded, OpenThermParamsPayload)
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +197,14 @@ def test_dev_type_emr_registration() -> None:
     assert DevType.EMR == "EMR"
     assert DEV_TYPE_MAP.HVAC_SLUGS[DevType.EMR] == "energy_meter"
     assert CLASS_BY_SLUG[DevType.EMR] is HvacEnergyMeter
+
+
+def test_domain_classification_2401_and_10e2() -> None:
+    """Pin domain sets: 2401 is shared (HEAT+HVAC); 10E2 stays unassigned."""
+    assert Code._2401 in _CODES_OF_BOTH_DOMAINS
+    assert Code._2401 not in CODES_OF_HEAT_DOMAIN_ONLY
+    assert Code._10E2 in _CODES_OF_NO_DOMAIN
+    assert Code._10E2 not in CODES_OF_HVAC_DOMAIN_ONLY
 
 
 @pytest.mark.parametrize(
@@ -359,6 +374,22 @@ def test_topology_handler_respects_locked_and_ignores_otb_2401() -> None:
     assert emitted == []
 
 
+@pytest.mark.parametrize(
+    "existing_class", [DevType.FAN, DevType.REM, DevType.DIS]
+)
+def test_topology_handler_does_not_convert_non_promotable_classes_to_emr(
+    existing_class: DevType,
+) -> None:
+    """Specific non-CO2 HVAC classes (e.g. FAN, REM, DIS) are never converted to EMR."""
+    meter_msg = _make_core_msg(
+        "000 RP --- 37:245360 20:257336 --:------ 2401 014 00016EADA0000000000000000000"
+    )
+    emitted: list[TopologyChangedEvent] = []
+    handler = _make_handler(emitted, {"37:245360": {"class": existing_class}})
+    handler.consume(meter_msg)
+    assert emitted == []
+
+
 # ---------------------------------------------------------------------------
 # Polling schedule test (passive 2401 only)
 # ---------------------------------------------------------------------------
@@ -375,6 +406,20 @@ def test_emr_polling_schedule_is_passive_for_2401() -> None:
 
     schedule = PollingManager.resolve_schedule_for_device(meter)
     assert schedule == {Code._10E0: INTERVAL_DAILY}
+    assert Code._2401 not in schedule
+
+
+def test_emr_scalar_polling_interval_does_not_enable_2401() -> None:
+    """A scalar polling_interval only adjusts active defaults (10E0), not opt-in 2401."""
+    meter = MagicMock()
+    meter._SLUG = DevType.EMR
+    meter.is_faked = False
+    meter.is_battery = False
+    meter.polling_interval = None
+    meter._polling_interval_scalar = 3600
+
+    schedule = PollingManager.resolve_schedule_for_device(meter)
+    assert schedule == {Code._10E0: 3600}
     assert Code._2401 not in schedule
 
 
